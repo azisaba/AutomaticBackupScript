@@ -45,3 +45,4 @@ bin/
 
 # Application files
 config.json
+logs/

@@ -7,10 +7,6 @@ import net.azisaba.automaticbackupscript.command.LocksCommand
 import net.azisaba.automaticbackupscript.command.MigrateCommand
 
 object Main {
-    init {
-        System.setProperty("org.slf4j.simpleLogger.logFile", "System.out")
-    }
-
     val parser = ArgParser("AutomaticBackupScript")
 
     @OptIn(ExperimentalCli::class)

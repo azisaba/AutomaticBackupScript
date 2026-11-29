@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Minecraft-style logging: logs/latest.log always holds the current run, and it is rotated
+  (gzipped, dated) whenever a new JVM starts or the day changes.
+  Override the directory with -Dlog.dir=/var/log/abs and the config with
+  -Dlog4j2.configurationFile=/path/to/log4j2.xml.
+-->
+<Configuration status="WARN">
+  <Properties>
+    <Property name="logDir">${sys:log.dir:-logs}</Property>
+  </Properties>
+  <Appenders>
+    <!-- stdout: normal progress messages, so piping the CLI keeps working as before -->
+    <Console name="Console" target="SYSTEM_OUT">
+      <ThresholdFilter level="WARN" onMatch="DENY" onMismatch="ACCEPT"/>
+      <PatternLayout pattern="[%d{HH:mm:ss}] [%t/%level] (%logger{1}) %msg%n"/>
+    </Console>
+    <!-- stderr: warnings and errors, which is what cron mails to the operator -->
+    <Console name="ConsoleError" target="SYSTEM_ERR">
+      <ThresholdFilter level="WARN" onMatch="ACCEPT" onMismatch="DENY"/>
+      <PatternLayout pattern="[%d{HH:mm:ss}] [%t/%level] (%logger{1}) %msg%n"/>
+    </Console>
+
+    <RollingRandomAccessFile name="LatestFile" fileName="${logDir}/latest.log" filePattern="${logDir}/%d{yyyy-MM-dd}-%i.log.gz">
+      <PatternLayout pattern="[%d{yyyy-MM-dd HH:mm:ss}] [%t/%level] (%logger) %msg%n"/>
+      <Policies>
+        <TimeBasedTriggeringPolicy/>
+        <OnStartupTriggeringPolicy/>
+      </Policies>
+      <!-- Minecraft's default of 7 per day silently overwrites today's earlier runs -->
+      <DefaultRolloverStrategy max="1000"/>
+    </RollingRandomAccessFile>
+  </Appenders>
+
+  <Loggers>
+    <Root level="info">
+      <AppenderRef ref="Console"/>
+      <AppenderRef ref="ConsoleError"/>
+      <AppenderRef ref="LatestFile"/>
+    </Root>
+  </Loggers>
+</Configuration>
