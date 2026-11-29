@@ -9,6 +9,7 @@ data class BackupConfig(
     val webhookUrl: String = "insert url here",
     val prefixIfWarning: String = ":warning: ",
     val runAsSudo: Boolean = false,
+    val unlockStaleLocks: Boolean = true,
     val knownHostsFile: String? = null,
     val forgetHosts: List<String> = listOf("[github.com]:22"),
     val binaries: BinariesInfo = BinariesInfo(),

@@ -3,6 +3,7 @@ package net.azisaba.automaticbackupscript
 import kotlinx.cli.ArgParser
 import kotlinx.cli.ExperimentalCli
 import net.azisaba.automaticbackupscript.command.BackupCommand
+import net.azisaba.automaticbackupscript.command.LocksCommand
 import net.azisaba.automaticbackupscript.command.MigrateCommand
 
 object Main {
@@ -18,6 +19,7 @@ object Main {
         parser.subcommands(
             BackupCommand,
             MigrateCommand,
+            LocksCommand,
         )
         parser.parse(args)
     }

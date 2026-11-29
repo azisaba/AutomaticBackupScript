@@ -4,7 +4,10 @@ import net.azisaba.automaticbackupscript.config.BackupConfig
 import net.azisaba.automaticbackupscript.config.BackupInfo
 import net.azisaba.automaticbackupscript.config.DependOp
 import net.azisaba.automaticbackupscript.config.DownloadInfo
+import net.azisaba.automaticbackupscript.restic.LockGuard
+import net.azisaba.automaticbackupscript.restic.StaleLockResolver
 import net.azisaba.automaticbackupscript.util.DurationLocale
+import net.azisaba.automaticbackupscript.util.LocalLockCheck
 import net.azisaba.automaticbackupscript.util.ProcessExecutor
 import net.azisaba.automaticbackupscript.util.WebhookUtil
 import net.azisaba.automaticbackupscript.util.toLocaleString
@@ -23,11 +26,6 @@ class Application {
     }
 
     private val successfulDownloads = mutableListOf<String>()
-
-    /**
-     * Return true if unlocked; false otherwise
-     */
-    private fun ensureNotLocked(repo: File) = File(repo, "locks").listFiles().isNullOrEmpty()
 
     suspend fun backup() {
         val duration =
@@ -118,13 +116,6 @@ class Application {
     }
 
     private suspend fun backup(info: BackupInfo) {
-        if (!ensureNotLocked(File(info.repo))) {
-            WebhookUtil.executeWebhook(
-                BackupConfig.config.webhookUrl,
-                ":warning: `${info.webhookName}`のリポジトリは他のプロセスによってロックされているためバックアップは作成されません。",
-            )
-            return
-        }
         val effectiveDepends = info.depend.filter { !it.startsWith("#") }
         if ((info.dependOp == DependOp.OR && !effectiveDepends.any { successfulDownloads.contains(it) }) ||
             (info.dependOp == DependOp.AND && !effectiveDepends.all { successfulDownloads.contains(it) })
@@ -137,6 +128,10 @@ class Application {
         }
         File.createTempFile("restic-password", ".tmp").use { tmp ->
             tmp.writeText(info.repoPassword)
+            when (checkLocks(info, tmp)) {
+                LockGuard.Skip -> return
+                LockGuard.Proceed, is LockGuard.InspectionFailed -> Unit
+            }
             val command = mutableListOf<String>()
             if (BackupConfig.config.runAsSudo) command.add("sudo")
             command.add(BackupConfig.config.binaries.restic)
@@ -193,6 +188,9 @@ class Application {
                             exitCode = ProcessExecutor.executeCommandStreamedOutput(File("."), *command.toTypedArray())
                         }
                     logger.info("restic process exited with code $exitCode")
+                    if (exitCode != 0) {
+                        logger.warn("restic backup failed: ${describeResticExitCode(exitCode)}")
+                    }
                     exitCode == 0
                 }
             if (success) {
@@ -210,6 +208,50 @@ class Application {
             }
         }
     }
+
+    /**
+     * Checks the repository locks through restic, removing stale ones when that is safe. Falls back
+     * to the local `locks/` directory check when restic cannot be queried (unreachable repository,
+     * wrong password, ...) so the previous behaviour is preserved for those cases.
+     */
+    private suspend fun checkLocks(
+        info: BackupInfo,
+        passwordFile: File,
+    ): LockGuard {
+        val resolver =
+            StaleLockResolver(
+                webhookUrl = BackupConfig.config.webhookUrl,
+                enabled = BackupConfig.config.unlockStaleLocks,
+                resticBinary = BackupConfig.config.binaries.restic,
+                runAsSudo = BackupConfig.config.runAsSudo,
+            )
+        return when (val guard = resolver.resolve(info.webhookName, info.repo, passwordFile)) {
+            is LockGuard.InspectionFailed -> {
+                if (LocalLockCheck.isLocked(File(info.repo))) {
+                    logger.warn("Falling back to local lock check: ${info.repo}/locks is not empty")
+                    WebhookUtil.executeWebhook(
+                        BackupConfig.config.webhookUrl,
+                        ":warning: `${info.webhookName}`のリポジトリは他のプロセスによってロックされているためバックアップは作成されません。",
+                    )
+                    LockGuard.Skip
+                } else {
+                    logger.warn("Falling back to local lock check: proceeding because ${info.repo}/locks is empty")
+                    LockGuard.Proceed
+                }
+            }
+
+            else -> guard
+        }
+    }
+
+    private fun describeResticExitCode(exitCode: Int): String =
+        when (exitCode) {
+            3 -> "some source files could not be read (an incomplete snapshot was created)"
+            10 -> "repository does not exist"
+            11 -> "repository is already locked by another process"
+            12 -> "incorrect password"
+            else -> "unknown error"
+        }
 
     private fun forgetHosts() {
         BackupConfig.config.forgetHosts.forEach { forgetHost(it, BackupConfig.config.knownHostsFile) }
