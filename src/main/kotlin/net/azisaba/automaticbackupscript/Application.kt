@@ -1,5 +1,6 @@
 package net.azisaba.automaticbackupscript
 
+import kotlinx.coroutines.delay
 import net.azisaba.automaticbackupscript.config.BackupConfig
 import net.azisaba.automaticbackupscript.config.BackupInfo
 import net.azisaba.automaticbackupscript.config.DependOp
@@ -15,13 +16,15 @@ import net.azisaba.automaticbackupscript.util.use
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import java.io.File
-import kotlin.time.Duration
 import kotlin.time.ExperimentalTime
 import kotlin.time.measureTime
 
 @OptIn(ExperimentalTime::class)
 class Application {
     companion object {
+        private const val MAX_ATTEMPTS = 3
+        private const val RETRY_DELAY_MS = 30_000L
+
         val logger: Logger = LoggerFactory.getLogger(Application::class.java)
     }
 
@@ -63,6 +66,21 @@ class Application {
         }
     }
 
+    private suspend fun runWithRetry(
+        operation: String,
+        command: List<String>,
+        isSuccessful: (Int) -> Boolean,
+    ): Int {
+        for (attempt in 1..MAX_ATTEMPTS) {
+            val exitCode = ProcessExecutor.executeCommandStreamedOutput(File("."), *command.toTypedArray())
+            logger.info("$operation exited with code $exitCode (attempt $attempt/$MAX_ATTEMPTS)")
+            if (isSuccessful(exitCode) || attempt == MAX_ATTEMPTS) return exitCode
+            logger.warn("$operation failed with code $exitCode. Retrying in ${RETRY_DELAY_MS / 1000} seconds")
+            delay(RETRY_DELAY_MS)
+        }
+        error("No attempts configured for $operation")
+    }
+
     private suspend fun download(info: DownloadInfo) {
         val command = mutableListOf<String>()
         if (BackupConfig.config.runAsSudo) command.add("sudo")
@@ -85,10 +103,9 @@ class Application {
         var exitCode: Int
         val duration =
             measureTime {
-                exitCode = ProcessExecutor.executeCommandStreamedOutput(File("."), *command.toTypedArray())
-                logger.info("rsync process exited with code $exitCode")
+                exitCode = runWithRetry("rsync ${info.webhookName}", command, ::isSuccessfulDownload)
             }
-        if (exitCode == 0 || exitCode == 23 || exitCode == 24) {
+        if (isSuccessfulDownload(exitCode)) {
             successfulDownloads.add(info.from)
             successfulDownloads.add(info.to)
             WebhookUtil.executeWebhook(
@@ -104,6 +121,8 @@ class Application {
             )
         }
     }
+
+    private fun isSuccessfulDownload(exitCode: Int): Boolean = exitCode == 0 || exitCode == 23 || exitCode == 24
 
     private suspend fun backupAll() {
         val duration =
@@ -144,8 +163,7 @@ class Application {
             }
             command.add("backup")
             val file = File(info.path)
-            val duration: Duration
-            val success =
+            val paths =
                 if (info.backupChildDirectoriesOnly) {
                     if (!file.exists()) {
                         logger.warn("${info.path} does not exist")
@@ -163,36 +181,31 @@ class Application {
                         )
                         return
                     }
-                    val result: Boolean
-                    duration =
-                        measureTime {
-                            result =
-                                file.listFiles { it.isDirectory }!!.all { child ->
-                                    try {
-                                        command.add(child.absolutePath)
-                                        val exitCode =
-                                            ProcessExecutor.executeCommandStreamedOutput(File("."), *command.toTypedArray())
-                                        logger.info("restic process exited with code $exitCode")
-                                        return@all exitCode == 0
-                                    } finally {
-                                        command.removeLast()
-                                    }
-                                }
-                        }
-                    result
+                    val children = file.listFiles { it.isDirectory }
+                    if (children == null) {
+                        logger.warn("Could not list directories in ${info.path}")
+                        WebhookUtil.executeWebhook(
+                            BackupConfig.config.webhookUrl,
+                            "${BackupConfig.config.prefixIfWarning}`${info.webhookName}`のバックアップに失敗しました（子ディレクトリを取得できません）",
+                        )
+                        return
+                    }
+                    children.asList()
                 } else {
-                    command.add(file.absolutePath)
-                    val exitCode: Int
-                    duration =
-                        measureTime {
-                            exitCode = ProcessExecutor.executeCommandStreamedOutput(File("."), *command.toTypedArray())
-                        }
-                    logger.info("restic process exited with code $exitCode")
+                    listOf(file)
+                }
+            var success = true
+            val duration = measureTime {
+                for (path in paths) {
+                    val exitCode = runWithRetry("restic backup ${path.absolutePath}", command + path.absolutePath) {
+                        it == 0
+                    }
                     if (exitCode != 0) {
                         logger.warn("restic backup failed: ${describeResticExitCode(exitCode)}")
+                        success = false
                     }
-                    exitCode == 0
                 }
+            }
             if (success) {
                 WebhookUtil.executeWebhook(
                     BackupConfig.config.webhookUrl,
